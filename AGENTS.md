@@ -87,6 +87,7 @@ AVFormatIDKey: kAudioFormatLinearPCM
 
 ## Non-Obvious Gotchas
 
-- First launch downloads and compiles the CoreML Parakeet models. The app is not transcription-ready until `TranscriptionService.initialize()` completes.
+- First launch downloads and compiles the CoreML Parakeet models, and the app is not transcription-ready until that completes.
+- macOS updates invalidate the compiled Neural Engine model, and recompiling takes ~25s. `CoreMLTranscriptionEngine.initialize()` loads a CPU copy first so dictation works meanwhile. Keep that order: CoreML holds a process-wide lock while compiling.
 - FluidAudio automatically switches long recordings to its memory-bounded file streaming path.
 - `make performance-test` runs the real one-minute speech benchmark and requires at least 20× real-time steady-state transcription.

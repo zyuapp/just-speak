@@ -167,6 +167,52 @@ final class TranscriptionPerformanceTests: XCTestCase {
         )
     }
 
+    func testCpuModelTranscribesWhileNeuralEngineModelLoads() async throws {
+        let fixture = try SpeechPerformanceFixture.makeShort()
+        defer { fixture.remove() }
+        try await CoreMLTranscriptionEngine().downloadAndInitialize()
+
+        let (neuralEngineGate, openNeuralEngineGate) = AsyncStream<Void>.makeStream()
+        let engine = CoreMLTranscriptionEngine {
+            for await _ in neuralEngineGate {}
+            return try await AsrModels.loadFromCache(version: .v2)
+        }
+        let cpuReady = expectation(description: "CPU model is usable")
+        let start = ProcessInfo.processInfo.systemUptime
+        let initialization = Task {
+            try await engine.initialize { cpuReady.fulfill() }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        let early = try await transcribe(fixture.audioURL, using: engine)
+        print(String(
+            format: "CPU model transcribed %.2fs after launch",
+            ProcessInfo.processInfo.systemUptime - start
+        ))
+        XCTAssertTrue(early.text.lowercased().contains(fixture.requiredEnding), early.text)
+        await fulfillment(of: [cpuReady], timeout: 1)
+
+        openNeuralEngineGate.finish()
+        try await initialization.value
+        let final = try await transcribe(fixture.audioURL, using: engine)
+        XCTAssertTrue(final.text.lowercased().contains(fixture.requiredEnding), final.text)
+    }
+
+    func testCpuModelSurvivesNeuralEngineFailure() async throws {
+        let fixture = try SpeechPerformanceFixture.makeVocabulary()
+        defer { fixture.remove() }
+        try await CoreMLTranscriptionEngine().downloadAndInitialize()
+
+        let engine = CoreMLTranscriptionEngine { throw CocoaError(.fileReadUnknown) }
+        try await engine.initialize()
+
+        let measurement = try await transcribe(fixture.audioURL, using: engine)
+        XCTAssertTrue(
+            measurement.text.lowercased().contains("api from"),
+            "Transcript: \(measurement.text)"
+        )
+    }
+
     private func transcribe(
         _ audioURL: URL,
         using engine: CoreMLTranscriptionEngine

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import FluidAudio
 import Foundation
 
@@ -40,12 +41,16 @@ nonisolated enum ModelSetupProgress: Equatable, Sendable {
 
 actor CoreMLTranscriptionEngine {
     typealias ProgressHandler = @Sendable (ModelSetupProgress) -> Void
+    typealias ModelLoader = @Sendable () async throws -> AsrModels
 
     private static let modelVersion: AsrModelVersion = .v2
     private static let minimumInferenceSamples = 16_000
 
     private let audioConverter = AudioConverter(sampleRate: 16_000)
+    private let loadNeuralEngineModels: ModelLoader
     private var manager: AsrManager?
+    private var isLoadingModel = false
+    private var modelWaiter: CheckedContinuation<Void, Never>?
     private var isTranscribing = false
     private var transcriptionWaiters: [CheckedContinuation<Void, Never>] = []
     private var vocabulary: [VocabularyEntry] = []
@@ -53,25 +58,54 @@ actor CoreMLTranscriptionEngine {
     private var boosting: VocabularyBoosting?
     private var ctcTask: Task<CtcResources, Error>?
 
+    init(
+        loadNeuralEngineModels: @escaping ModelLoader = {
+            try await AsrModels.loadFromCache(version: CoreMLTranscriptionEngine.modelVersion)
+        }
+    ) {
+        self.loadNeuralEngineModels = loadNeuralEngineModels
+    }
+
     nonisolated var isModelDownloaded: Bool {
         let directory = AsrModels.defaultCacheDirectory(for: Self.modelVersion)
         return AsrModels.modelsExist(at: directory, version: Self.modelVersion)
     }
 
-    func initialize() async throws {
+    /// Loads a CPU copy of the cached model, then replaces it with the Neural Engine one. CoreML recompiles
+    /// the latter after a macOS update, which takes tens of seconds; the CPU copy serves transcriptions
+    /// meanwhile. CoreML compiles one model at a time per process, so the CPU copy has to load first.
+    /// `onCpuReady` is called when the CPU copy becomes usable.
+    func initialize(onCpuReady: (@Sendable () async -> Void)? = nil) async throws {
         guard isModelDownloaded else {
             throw CoreMLTranscriptionEngineError.modelNotDownloaded
         }
 
+        isLoadingModel = true
+        defer { finishLoadingModel() }
+
+        if await loadCpuModels() {
+            await onCpuReady?()
+        }
+
         do {
-            let models = try await AsrModels.loadFromCache(version: Self.modelVersion)
-            try await configureManager(with: models)
-        } catch let error as CoreMLTranscriptionEngineError {
-            throw error
+            try await configureManager(with: await loadNeuralEngineModels())
         } catch {
-            throw CoreMLTranscriptionEngineError.modelInitializationFailed(
-                error.localizedDescription
-            )
+            guard manager == nil else {
+                print("Neural Engine model unavailable, staying on CPU: \(error)")
+                return
+            }
+            throw error as? CoreMLTranscriptionEngineError
+                ?? .modelInitializationFailed(error.localizedDescription)
+        }
+    }
+
+    private func loadCpuModels() async -> Bool {
+        do {
+            try await configureManager(with: await CpuAsrModels.load(version: Self.modelVersion))
+            return true
+        } catch {
+            print("CPU model unavailable: \(error)")
+            return false
         }
     }
 
@@ -95,13 +129,15 @@ actor CoreMLTranscriptionEngine {
         }
     }
 
+    /// Waits for a usable model when one is loading.
     func transcribe(audioFile: URL) async throws -> String {
+        await waitForTranscriptionSlot()
+        defer { releaseTranscriptionSlot() }
+
+        await waitForModel()
         guard let manager else {
             throw CoreMLTranscriptionEngineError.modelNotDownloaded
         }
-
-        await waitForTranscriptionSlot()
-        defer { releaseTranscriptionSlot() }
 
         do {
             return try await transcribe(audioFile, using: manager)
@@ -148,6 +184,23 @@ actor CoreMLTranscriptionEngine {
         }
 
         manager = newManager
+        resumeModelWaiter()
+    }
+
+    private func finishLoadingModel() {
+        isLoadingModel = false
+        resumeModelWaiter()
+    }
+
+    /// Only the holder of the transcription slot may call this, so there is at most one waiter.
+    private func waitForModel() async {
+        guard manager == nil, isLoadingModel else { return }
+        await withCheckedContinuation { modelWaiter = $0 }
+    }
+
+    private func resumeModelWaiter() {
+        modelWaiter?.resume()
+        modelWaiter = nil
     }
 
     /// Replaces the boosted vocabulary. A list without usable terms turns boosting off and releases the
@@ -216,6 +269,43 @@ actor CoreMLTranscriptionEngine {
         }
 
         transcriptionWaiters.removeFirst().resume()
+    }
+}
+
+/// Loads the cached Parakeet models for CPU inference, which needs no Neural Engine compilation.
+/// Unlike FluidAudio's loader, a failure leaves the cached files in place.
+nonisolated private enum CpuAsrModels {
+    private typealias Names = ModelNames.ASR
+
+    static func load(version: AsrModelVersion) async throws -> AsrModels {
+        let directory = AsrModels.defaultCacheDirectory(for: version)
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuOnly
+
+        func model(_ fileName: String) async throws -> MLModel {
+            try await MLModel.load(
+                contentsOf: directory.appendingPathComponent(fileName),
+                configuration: configuration
+            )
+        }
+
+        return AsrModels(
+            encoder: try await model(Names.encoderFile),
+            preprocessor: try await model(Names.preprocessorFile),
+            decoder: try await model(Names.decoderFile),
+            joint: try await model(Names.jointFile),
+            configuration: configuration,
+            vocabulary: try vocabulary(in: directory),
+            version: version
+        )
+    }
+
+    private static func vocabulary(in directory: URL) throws -> [Int: String] {
+        let data = try Data(contentsOf: directory.appendingPathComponent(Names.vocabularyFile))
+        let tokens = try JSONDecoder().decode([String: String].self, from: data)
+        return Dictionary(uniqueKeysWithValues: tokens.compactMap { key, token in
+            Int(key).map { ($0, token) }
+        })
     }
 }
 

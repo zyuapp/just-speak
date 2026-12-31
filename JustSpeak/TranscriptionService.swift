@@ -20,6 +20,7 @@ final class TranscriptionService {
 
     private let engine: CoreMLTranscriptionEngine
     private var ready = false
+    private var loadingCachedModel = false
 
     init(engine: CoreMLTranscriptionEngine = CoreMLTranscriptionEngine()) {
         self.engine = engine
@@ -29,16 +30,30 @@ final class TranscriptionService {
         ready
     }
 
+    /// Recordings made while the cached model loads are transcribed once it is usable.
+    var canTranscribe: Bool {
+        ready || loadingCachedModel
+    }
+
     var isModelDownloaded: Bool {
         engine.isModelDownloaded
     }
 
-    func initialize() async throws {
+    /// Calls `onReady` as soon as dictation works, which can be long before this returns.
+    func initialize(onReady: @escaping @MainActor @Sendable () -> Void) async throws {
         ready = false
+        loadingCachedModel = true
+        defer { loadingCachedModel = false }
+
+        let markReady: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, !ready else { return }
+            ready = true
+            onReady()
+        }
 
         do {
-            try await engine.initialize()
-            ready = true
+            try await engine.initialize(onCpuReady: markReady)
+            markReady()
         } catch {
             throw TranscriptionServiceError.modelSetupFailed(error.localizedDescription)
         }
@@ -89,7 +104,7 @@ final class TranscriptionService {
     }
 
     func transcribe(audioFile: URL) async throws -> String {
-        guard ready else {
+        guard canTranscribe else {
             throw TranscriptionServiceError.modelNotDownloaded
         }
 

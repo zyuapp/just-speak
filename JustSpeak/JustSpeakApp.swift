@@ -56,6 +56,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let vocabularyStore = VocabularyStore()
     private let vocabularyMenu = NSMenu()
     private var vocabularyStatus = VocabularyStatus.preparing
+    private var isHotkeyActive = false
+    private var didAnnounceReady = false
+    private var isStatusIconIdle = true
+    private var isModelLoading = false {
+        didSet {
+            if isStatusIconIdle { updateStatusIcon() }
+        }
+    }
     private var shortcutMenuItem: NSMenuItem?
     private var subscriptions = Set<AnyCancellable>()
     private static let selectedDeviceKey = "selectedAudioInputDevice"
@@ -427,7 +435,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if transcriptionService.isModelDownloaded {
             initializeTranscriptionService()
         } else {
-            updateStatusIcon(downloading: true)
+            isModelLoading = true
             showNotification(
                 title: "Downloading Model",
                 body: "First time setup: downloading the optimized Parakeet model"
@@ -436,17 +444,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             transcriptionService.downloadModelIfNeeded { [weak self] progress in
                 self?.updateModelSetupProgress(progress)
             } completion: { [weak self] result in
-                self?.updateStatusIcon(downloading: false)
+                self?.isModelLoading = false
                 self?.removeModelSetupProgress()
 
                 switch result {
                 case .success:
                     print("Model downloaded and initialized successfully")
                     self?.applyVocabulary()
-                    self?.showNotification(
-                        title: "Setup Complete",
-                        body: "Parakeet model ready for transcription"
-                    )
+                    self?.announceDictationReadyIfNeeded()
                 case .failure(let error):
                     print("Model download failed: \(error)")
                     self?.showNotification(
@@ -459,16 +464,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func initializeTranscriptionService() {
-        updateStatusIcon(downloading: true)
+        isModelLoading = true
         Task { [weak self] in
             guard let self else { return }
 
             do {
-                try await transcriptionService.initialize()
+                try await transcriptionService.initialize { [weak self] in
+                    self?.isModelLoading = false
+                    self?.announceDictationReadyIfNeeded()
+                }
                 print("Transcription service initialized")
-                updateStatusIcon(downloading: false)
                 applyVocabulary()
             } catch {
+                isModelLoading = false
                 print("Failed to initialize transcription service: \(error)")
                 updateStatusIcon(error: true)
                 showNotification(
@@ -583,11 +591,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         hotkeyManager.onPermissionGranted = { [weak self] in
             self?.updateAccessibilityMenuItem()
-            self?.announceHotkeyReady()
+            self?.isHotkeyActive = true
+            self?.announceDictationReadyIfNeeded()
         }
 
         if hotkeyManager.start() {
-            announceHotkeyReady()
+            isHotkeyActive = true
         } else {
             print("❌ Failed to start hotkey listener - waiting for permission")
             showNotification(
@@ -597,9 +606,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func announceHotkeyReady() {
+    private func announceDictationReadyIfNeeded() {
+        guard isHotkeyActive, transcriptionService.isReady, !didAnnounceReady else { return }
+        didAnnounceReady = true
+
         let shortcutName = shortcutStore.shortcut.displayName
-        print("✅ Hotkey listener ready - Hold \(shortcutName) to record")
+        print("✅ Dictation ready - Hold \(shortcutName) to record")
         showNotification(
             title: "Voice Dictation Ready",
             body: "Hold \(shortcutName) to record, press Escape to cancel"
@@ -819,11 +831,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func processRecording(url: URL) {
-        guard transcriptionService.isReady else {
+        guard transcriptionService.canTranscribe else {
             AudioRecorder.removeRecordingFile(at: url)
             showNotification(
                 title: "Transcription Unavailable",
-                body: "Parakeet model not ready. Please wait for download to complete."
+                body: isModelLoading
+                    ? "Parakeet model not ready. Please wait for download to complete."
+                    : "Parakeet model failed to load. Relaunch Just Speak to try again."
             )
             updateStatusIcon(error: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -877,20 +891,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clipboardManager.copyAndPaste(trimmed)
     }
 
-    private func updateStatusIcon(recording: Bool = false, processing: Bool = false, downloading: Bool = false, error: Bool = false) {
+    private func updateStatusIcon(recording: Bool = false, processing: Bool = false, error: Bool = false) {
         guard let button = statusItem?.button else { return }
+        isStatusIconIdle = !(recording || processing || error)
 
         if error {
             button.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "Error")
-            button.image?.isTemplate = true
-        } else if downloading {
-            button.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Downloading")
             button.image?.isTemplate = true
         } else if processing {
             button.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "Processing")
             button.image?.isTemplate = true
         } else if recording {
             button.image = NSImage(systemSymbolName: "mic.fill.badge.plus", accessibilityDescription: "Recording")
+            button.image?.isTemplate = true
+        } else if isModelLoading {
+            button.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Loading model")
             button.image?.isTemplate = true
         } else {
             button.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Just Speak")
